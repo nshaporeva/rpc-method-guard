@@ -1,0 +1,8 @@
+{
+  "default": { "rps": null, "daily": null },
+  "methods": {
+    "getProgramAccounts": { "rps": 1 },
+    "getBlock": { "rps": 5, "daily": 1000 },
+    "getMultipleAccounts": { "rps": 2 }
+  }
+}
