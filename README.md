@@ -45,7 +45,7 @@ curl -s http://127.0.0.1:8787/_report.csv
 - `GUARD_PORT` (default `8787`): the local port.
 - `LIMITS_FILE` (default `limits.json`): the limits file.
 
-The guard reads only environment variables. It does not open `.env` itself: `.env.example` is just a reminder of what to export.
+The guard takes its settings only from environment variables, and the limits from the file set in `LIMITS_FILE`. It does not open `.env` itself: `.env.example` is just a reminder of what to export.
 
 ## Limits
 
