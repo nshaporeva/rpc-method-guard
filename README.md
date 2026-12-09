@@ -1,6 +1,6 @@
 # rpc-method-guard
 
-A small local proxy that sits in front of a blockchain RPC node. It shows which JSON-RPC methods use your quota and lets you cap any single method.
+A small local proxy that sits in front of a blockchain RPC node. It shows which JSON-RPC methods use your quota, lets you cap any single method and can stop traffic when a budget of pricing units is used up.
 
 ## Why
 
@@ -11,13 +11,11 @@ Teams often share one node endpoint between several services, scripts and AI age
 - Counts requests per method: allowed, blocked, upstream errors, average latency, share of total.
 - Enforces limits per method: requests per second and requests per day.
 - Answers blocked calls with a JSON-RPC error (`-32005`) that names the limit that fired. Per-second blocks return HTTP 429 with `Retry-After: 1`. Per-day blocks return HTTP 403, so clients do not retry in vain.
-- Marks its own errors with `"source": "rpc-method-guard"` in `error.data`. Some nodes use the same `-32005` and HTTP 429 for their own rate limit, so this field is the way to tell the guard's limit from the node's.
-- Keeps working if `limits.json` is broken, half-written, has a wrong structure, or disappears after it was read: it stays on the last valid limits and prints a warning once. If the file was never there, the guard runs without limits. A valid file has objects for `default` and for each method rule, and `rps` and `daily` are numbers of 0 or more, or `null`.
+- Keeps working if `limits.json` is broken or half-written: it stays on the last valid limits and prints a warning.
 - Supports batch requests: blocks only the calls over the limit, keeps order and ids, and rejects invalid items without sending them to the node.
-- Follows JSON-RPC for notifications (calls without `id`): forwards and counts them, but never answers them. A request made only of notifications gets HTTP 204 with an empty body.
-- Accepts bursts of parallel requests: the connection queue holds 128 connections, so a burst of parallel calls reaches the node instead of being dropped.
 - Gives a live report as JSON (`/_report`) and CSV (`/_report.csv`), and saves `usage.csv` when it stops, including when it runs in the background.
 - Reads limits from `limits.json` on every request, so you can change a limit without a restart.
+- Optional: estimates pricing units (compute units) per call and enforces a unit budget, with a warning before the stop. See [Unit budget](#unit-budget).
 
 Python standard library only. No dependencies.
 
@@ -37,15 +35,8 @@ curl -s http://127.0.0.1:8787 -H 'Content-Type: application/json' \
 
 curl -s http://127.0.0.1:8787/_report
 curl -s http://127.0.0.1:8787/_report.csv
+curl -s http://127.0.0.1:8787/_budget
 ```
-
-## Configuration
-
-- `UPSTREAM_URL` (required): the node endpoint, usually with an access token.
-- `GUARD_PORT` (default `8787`): the local port.
-- `LIMITS_FILE` (default `limits.json`): the limits file.
-
-The guard takes its settings only from environment variables, and the limits from the file set in `LIMITS_FILE`. It does not open `.env` itself: `.env.example` is just a reminder of what to export.
 
 ## Limits
 
@@ -54,50 +45,69 @@ The guard takes its settings only from environment variables, and the limits fro
   "default": { "rps": null, "daily": null },
   "methods": {
     "getProgramAccounts": { "rps": 1 },
-    "getBlock": { "rps": 5, "daily": 1000 },
-    "getMultipleAccounts": { "rps": 2 }
+    "getBlock": { "rps": 5, "daily": 1000 }
   }
 }
 ```
 
-`null` means no limit. `default` applies to every method, and a method rule adds to it, replacing only the keys it sets. With `"default": {"daily": 1000}` and `"getBalance": {"rps": 2}`, getBalance has both limits.
+`null` means no limit. `default` applies to every method that has no rule of its own.
+
+## Unit budget
+
+Many providers bill in pricing units, not in requests: a trace call can cost several times more than a simple read. A request limit does not protect the bill, and an AI agent that works through the node cannot see what it has spent. The unit budget covers both.
+
+Copy `units.example.json` to `units.json` to turn it on. Without this file the guard works as before.
+
+```json
+{
+  "chain_multiplier": 20,
+  "archive": false,
+  "default_method_multiplier": 1,
+  "method_multipliers": {
+    "debug_*": 2,
+    "trace_*": 2,
+    "trace_replayTransaction": 4
+  },
+  "budget": { "units": 20000, "period": "day", "warn_at": 0.8 }
+}
+```
+
+- Cost of one call = `chain_multiplier` x method multiplier x 2 if `archive` is true. This is the formula several providers publish. Take the numbers from your provider's pricing table; the example is only a starting point.
+- A method rule is an exact name or a prefix ending with `*`. The longest matching rule wins.
+- `period` is `day` (resets at midnight UTC) or `session` (resets when the guard restarts).
+- From `warn_at` (80% by default) every response carries `X-Guard-Budget-State: warning`, and the guard prints one warning line.
+- A call that does not fit into the rest of the budget is not sent to the node. The guard answers HTTP 403 and JSON-RPC error `-32005` with the spent amount, the budget and the cost of the call, and tells the client not to retry.
+- `GET /_budget` returns spent, remaining, state (`ok`, `warning`, `exhausted`) and the top methods by units.
+- The file is re-read on every request: raise the budget and traffic continues without a restart.
+
+The count is an estimate made on the client side. It includes every call sent to the node, also the ones the node answered with an error. Compare it with the balance your provider shows; the difference tells you how far the public pricing table is from real billing.
+
+Checked on a live BNB Smart Chain node of a provider that bills in compute units: 110 calls, 2,200 units estimated, and the balance in the provider's dashboard went down by exactly 2,200. Ten more calls were stopped by the budget and cost nothing.
 
 ## Report columns
 
 | Column | Meaning |
 |---|---|
-| `method` | JSON-RPC method name |
 | `allowed` | calls forwarded to the node |
 | `share_of_allowed` | share of all forwarded calls, in percent |
-| `blocked_rps`, `blocked_daily` | calls stopped by the guard, by limit type |
-| `upstream_errors` | calls that failed at the node: an error answer, an HTTP status other than 200, or the node unreachable |
+| `units`, `share_of_units` | estimated pricing units spent by the method, and its share of all units |
+| `unit_cost` | estimated units for one call of the method |
+| `blocked_rps`, `blocked_daily`, `blocked_budget` | calls stopped by the guard, by limit type |
+| `upstream_errors` | calls the node answered with an error |
 | `avg_latency_ms` | average round trip to the node |
 | `last_blocked_by` | the limit that stopped the most recent blocked call |
 | `current_limit_rps`, `current_limit_daily` | limits in force right now |
 
-The JSON report also has `since_utc`, `forwarded_to_node` and `blocked_by_guard` at the top level.
-
-## Response codes
-
-| Situation | HTTP code |
-|---|---|
-| Blocked by a per-second limit, nothing forwarded | 429 with `Retry-After: 1` |
-| Blocked by a per-day limit, or a mix of per-second and per-day | 403 |
-| Batch where some calls were forwarded | the node's code; blocked calls get `-32005` inside the batch |
-| Invalid JSON, empty batch, or only invalid items | 400 |
-| Node unreachable | 502 |
-| Error from the node itself | the node's HTTP code, passed as is |
-
 ## Use it from an AI agent
 
-`skill/SKILL.md` is a skill for Claude Code. With it the agent can start the guard, route its own RPC calls through it and answer questions like "which methods used my quota today?" or "cap getProgramAccounts at 1 request per second".
+The repository ships a skill for Claude Code in `.claude/skills/rpc-method-guard/SKILL.md`. Open this folder in Claude Code and the skill is available with no setup; to use it in every project, copy the `rpc-method-guard` folder to `~/.claude/skills/`. With it the agent can start the guard, route its own RPC calls through it and answer questions like "which methods used my quota today?" or "cap getProgramAccounts at 1 request per second". With a unit budget the skill also makes the agent report its spend at the warning and stop at the limit.
 
 ## Not included
 
 - WebSocket subscriptions. The guard handles HTTP JSON-RPC only.
-- Request units. It counts requests, not provider-specific pricing units.
-- Shared state. It runs on one machine and keeps counters in memory.
+- Exact billing. Units are estimated from a table you provide; the guard does not read the provider's balance.
+- Shared or saved state. It runs on one machine and keeps counters in memory, so a restart resets the counters and the spent units.
 
 ## Safety
 
-The node endpoint usually contains an access token. The guard reads it from `UPSTREAM_URL`, never prints it and never writes it to disk. `limits.json`, `usage.csv` and `.env` are in `.gitignore`.
+The node endpoint usually contains an access token. The guard reads it from `UPSTREAM_URL`, never prints it and never writes it to disk. `limits.json`, `units.json`, `usage.csv` and `.env` are in `.gitignore`.

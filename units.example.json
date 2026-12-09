@@ -1,0 +1,11 @@
+{
+  "chain_multiplier": 20,
+  "archive": false,
+  "default_method_multiplier": 1,
+  "method_multipliers": {
+    "debug_*": 2,
+    "trace_*": 2,
+    "trace_replayTransaction": 4
+  },
+  "budget": { "units": 20000, "period": "day", "warn_at": 0.8 }
+}
