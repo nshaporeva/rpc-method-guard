@@ -15,6 +15,7 @@ Teams often share one node endpoint between several services, scripts and AI age
 - Supports batch requests: blocks only the calls over the limit, keeps order and ids, and rejects invalid items without sending them to the node.
 - Gives a live report as JSON (`/_report`) and CSV (`/_report.csv`), and saves `usage.csv` when it stops, including when it runs in the background.
 - Reads limits from `limits.json` on every request, so you can change a limit without a restart.
+- Shows who used the quota, if clients name themselves. See [Clients](#clients).
 - Optional: estimates pricing units (compute units) per call and enforces a unit budget, with a warning before the stop. See [Unit budget](#unit-budget).
 
 Python standard library only. No dependencies.
@@ -51,6 +52,24 @@ curl -s http://127.0.0.1:8787/_budget
 ```
 
 `null` means no limit. `default` applies to every method that has no rule of its own.
+
+## Clients
+
+A limit per method tells you which method used the quota. It does not tell you who called it. If a service and an AI agent share one endpoint and call the same method, the method report cannot separate them.
+
+A client can name itself with one header:
+
+```bash
+curl -s http://127.0.0.1:8787 -H 'Content-Type: application/json' \
+  -H 'X-Guard-Client: research-agent' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}'
+```
+
+`/_report` then has a `clients` list: allowed and blocked calls, estimated units, share of the total and the most used method for each name. Calls without the header are counted as `unlabeled`.
+
+- The name is a label for the report, not a login. Any client can send any name, so use it for accounting between your own services, not for access control.
+- The header stays in the guard. It is not sent to the node.
+- Limits and the unit budget still work per method and for all traffic together. A limit per client is the next step, not part of this version.
 
 ## Unit budget
 

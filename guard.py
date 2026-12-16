@@ -13,6 +13,7 @@ import csv
 import io
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -32,6 +33,8 @@ lock = threading.Lock()
 stats = defaultdict(lambda: {"allowed": 0, "blocked_rps": 0, "blocked_daily": 0,
                              "blocked_budget": 0, "units": 0,
                              "errors": 0, "latency_ms": 0.0, "last_blocked_by": ""})
+clients = defaultdict(lambda: {"allowed": 0, "blocked": 0, "units": 0, "methods": defaultdict(int)})
+MAX_CLIENTS = 100                    # more names than this are counted together as "other"
 recent = defaultdict(deque)          # method -> timestamps of the last second
 daily = defaultdict(int)             # method -> allowed requests today (UTC)
 state = {"day": None, "started": time.time(), "units_spent": 0, "warned_budget": False}
@@ -134,7 +137,19 @@ def budget_status():
     return out
 
 
-def check(method):
+def client_name(raw):
+    """Name from the X-Guard-Client header. It is a label for the report, not a login:
+    any client can send any name. Calls without the header are counted as "unlabeled"."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "", raw or "")[:64]
+    if not name:
+        return "unlabeled"
+    with lock:
+        if name not in clients and len(clients) >= MAX_CLIENTS:
+            return "other"
+    return name
+
+
+def check(method, client="unlabeled"):
     """Return None if the call is allowed, otherwise (reason, limit_value)."""
     rps, per_day = limit_for(method)
     cfg = load_units()
@@ -155,20 +170,26 @@ def check(method):
         if per_day is not None and daily[method] >= per_day:
             stats[method]["blocked_daily"] += 1
             stats[method]["last_blocked_by"] = f"{per_day} per day"
+            clients[client]["blocked"] += 1
             return "daily", per_day
         if rps is not None and len(window) >= rps:
             stats[method]["blocked_rps"] += 1
             stats[method]["last_blocked_by"] = f"{rps} per second"
+            clients[client]["blocked"] += 1
             return "rps", rps
         if budget is not None and state["units_spent"] + cost > budget:
             stats[method]["blocked_budget"] += 1
             stats[method]["last_blocked_by"] = f"unit budget {budget} per {period}"
+            clients[client]["blocked"] += 1
             return "budget", {"budget": budget, "spent": state["units_spent"], "cost": cost, "period": period}
         window.append(now)
         daily[method] += 1
         stats[method]["allowed"] += 1
         stats[method]["units"] += cost
         state["units_spent"] += cost
+        clients[client]["allowed"] += 1
+        clients[client]["units"] += cost
+        clients[client]["methods"][method] += 1
         if budget is not None and not state["warned_budget"] and state["units_spent"] >= budget * warn_at:
             state["warned_budget"] = True
             print(f"warning: {state['units_spent']} of {budget} units used ({period} budget)", file=sys.stderr, flush=True)
@@ -230,12 +251,16 @@ def report():
         total = sum(r["allowed"] for r in rows)
         blocked = sum(r["blocked_rps"] + r["blocked_daily"] + r["blocked_budget"] for r in rows)
         units_total = sum(r["units"] for r in rows)
-    for r in rows:
+        by_client = [{"client": name, "allowed": c["allowed"], "blocked": c["blocked"], "units": c["units"],
+                      "top_method": max(c["methods"], key=c["methods"].get) if c["methods"] else ""}
+                     for name, c in sorted(clients.items(), key=lambda kv: (-kv[1]["units"], -kv[1]["allowed"], kv[0]))]
+    for r in rows + by_client:
         r["share_of_allowed"] = round(100 * r["allowed"] / total, 1) if total else 0
         r["share_of_units"] = round(100 * r["units"] / units_total, 1) if units_total else 0
     return {"since_utc": datetime.fromtimestamp(state["started"], timezone.utc).isoformat(timespec="seconds"),
             "forwarded_to_node": total, "blocked_by_guard": blocked,
-            "units_estimated": units_total, "budget": budget_status(), "methods": rows}
+            "units_estimated": units_total, "budget": budget_status(), "methods": rows,
+            "clients": by_client}
 
 
 def report_csv():
@@ -293,13 +318,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, rpc_error(None, -32600, "Invalid Request"))
             return
         calls = payload if is_batch else [payload]
+        client = client_name(self.headers.get("X-Guard-Client"))   # stays here, never sent to the node
         results, allowed, reasons = {}, [], set()
         for i, call in enumerate(calls):
             if not isinstance(call, dict) or not isinstance(call.get("method"), str):
                 results[i] = rpc_error(call.get("id") if isinstance(call, dict) else None,
                                        -32600, "Invalid Request")   # never forwarded
                 continue
-            hit = check(call["method"])
+            hit = check(call["method"], client)
             if hit:
                 results[i] = blocked_error(call, *hit)
                 reasons.add(hit[0])

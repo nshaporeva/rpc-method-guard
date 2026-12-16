@@ -1,6 +1,6 @@
 """End-to-end tests: the guard runs against a local stub node. No endpoint needed.
 
-The tests share one guard process and run in name order (test_1 ... test_7):
+The tests share one guard process and run in name order (test_1 ... test_8):
 later tests rely on the counters left by earlier ones.
 """
 import json
@@ -20,6 +20,7 @@ STUB_PORT, GUARD_PORT = 18911, 18912
 GUARD = f"http://127.0.0.1:{GUARD_PORT}"
 SECRET = "secret-token-for-tests"
 seen = []                                   # methods the stub node received
+seen_headers = []                           # header names the stub node received
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -30,6 +31,7 @@ class Stub(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         calls = body if isinstance(body, list) else [body]
         seen.extend(c.get("method") for c in calls)
+        seen_headers.extend(k.lower() for k in self.headers.keys())
         out = [{"jsonrpc": "2.0", "id": c.get("id"), "result": 1} for c in calls]
         data = json.dumps(out if isinstance(body, list) else out[0]).encode()
         self.send_response(200)
@@ -39,9 +41,11 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def post(payload):
-    req = urllib.request.Request(GUARD, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
+def post(payload, client=None):
+    headers = {"Content-Type": "application/json"}
+    if client is not None:
+        headers["X-Guard-Client"] = client
+    req = urllib.request.Request(GUARD, data=json.dumps(payload).encode(), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read()), dict(r.headers)
@@ -153,6 +157,28 @@ class GuardTest(unittest.TestCase):
         self.log.flush()
         self.log.seek(0)
         self.assertNotIn(SECRET, self.log.read() + csv_text + get("/_report"))
+
+    def test_8_report_shows_who_spent_the_units(self):
+        self.write(self.units, {"chain_multiplier": 10, "method_multipliers": {"trace_*": 2},
+                                "budget": {"units": 1000, "period": "session", "warn_at": 0.8}})
+        for _ in range(3):
+            self.assertEqual(post(call("eth_call"), client="billing-service")[0], 200)     # 3 x 10 units
+        self.assertEqual(post(call("trace_block"), client="research-agent")[0], 200)       # 20 units
+        self.assertEqual(post([call("trace_block", 1), call("eth_call", 2)],
+                              client="research-agent")[0], 200)                            # 20 + 10 units
+        self.write(self.limits, {"default": {}, "methods": {"eth_getLogs": {"daily": 0}}})
+        self.assertEqual(post(call("eth_getLogs"), client="research-agent")[0], 403)       # method is switched off
+        self.assertEqual(post(call("eth_call"), client="bad name; <script>")[0], 200)      # unsafe characters are dropped
+
+        by_name = {c["client"]: c for c in json.loads(get("/_report"))["clients"]}
+        agent, service = by_name["research-agent"], by_name["billing-service"]
+        self.assertEqual((agent["allowed"], agent["units"], agent["blocked"]), (3, 50, 1))
+        self.assertEqual(agent["top_method"], "trace_block")
+        self.assertEqual((service["allowed"], service["units"], service["blocked"]), (3, 30, 0))
+        self.assertIn("unlabeled", by_name)                    # calls from the earlier tests had no label
+        self.assertIn("badnamescript", by_name)
+        self.assertGreater(agent["share_of_units"], service["share_of_units"])
+        self.assertNotIn("x-guard-client", seen_headers)       # the label is not sent to the node
 
 
 if __name__ == "__main__":
