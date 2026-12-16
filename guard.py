@@ -176,9 +176,10 @@ def check(method):
 
 
 def rpc_error(call_id, code, message, data=None):
-    err = {"code": code, "message": message}
-    if data:
-        err["data"] = data
+    # "source" tells an error made by the guard from an error returned by the node:
+    # both can use the same code (-32005 is a common "limit exceeded" code).
+    err = {"code": code, "message": message,
+           "data": dict(data or {}, source="rpc-method-guard")}
     return {"jsonrpc": "2.0", "id": call_id, "error": err}
 
 

@@ -10,7 +10,7 @@ Teams often share one node endpoint between several services, scripts and AI age
 
 - Counts requests per method: allowed, blocked, upstream errors, average latency, share of total.
 - Enforces limits per method: requests per second and requests per day.
-- Answers blocked calls with a JSON-RPC error (`-32005`) that names the limit that fired. Per-second blocks return HTTP 429 with `Retry-After: 1`. Per-day blocks return HTTP 403, so clients do not retry in vain.
+- Answers blocked calls with a JSON-RPC error (`-32005`) that names the limit that fired. Every error made by the guard carries `"source": "rpc-method-guard"` in `error.data`, so a client can tell it from an error returned by the node, which may use the same code. Per-second blocks return HTTP 429 with `Retry-After: 1`. Per-day blocks return HTTP 403, so clients do not retry in vain.
 - Keeps working if `limits.json` is broken or half-written: it stays on the last valid limits and prints a warning.
 - Supports batch requests: blocks only the calls over the limit, keeps order and ids, and rejects invalid items without sending them to the node.
 - Gives a live report as JSON (`/_report`) and CSV (`/_report.csv`), and saves `usage.csv` when it stops, including when it runs in the background.
@@ -80,9 +80,19 @@ Copy `units.example.json` to `units.json` to turn it on. Without this file the g
 - `GET /_budget` returns spent, remaining, state (`ok`, `warning`, `exhausted`) and the top methods by units.
 - The file is re-read on every request: raise the budget and traffic continues without a restart.
 
-The count is an estimate made on the client side. It includes every call sent to the node, also the ones the node answered with an error. Compare it with the balance your provider shows; the difference tells you how far the public pricing table is from real billing.
+Flat pricing works too. If your provider charges one unit per request and two per archive request, use:
 
-Checked on a live BNB Smart Chain node of a provider that bills in compute units: 110 calls, 2,200 units estimated, and the balance in the provider's dashboard went down by exactly 2,200. Ten more calls were stopped by the budget and cost nothing.
+```json
+{
+  "chain_multiplier": 1,
+  "archive": false,
+  "budget": { "units": 100000, "period": "day", "warn_at": 0.8 }
+}
+```
+
+Set `archive` to `true` when the traffic goes to archive data. The switch applies to all calls; the guard does not look at the block a call asks for.
+
+The count is an estimate made on the client side. It includes every call sent to the node, also the ones the node answered with an error. Compare it with the balance your provider shows; the difference tells you how far the public pricing table is from real billing.
 
 ## Report columns
 
@@ -97,6 +107,19 @@ Checked on a live BNB Smart Chain node of a provider that bills in compute units
 | `avg_latency_ms` | average round trip to the node |
 | `last_blocked_by` | the limit that stopped the most recent blocked call |
 | `current_limit_rps`, `current_limit_daily` | limits in force right now |
+
+## Checked on live nodes
+
+- Per-method limits and the usage report: a Solana Mainnet node on a provider's free plan.
+- Unit budget: a BNB Smart Chain node of a provider that bills in compute units. 110 calls, 2,200 units estimated, and the balance in the provider's dashboard went down by exactly 2,200. Ten more calls were stopped by the budget and cost nothing.
+
+## Tests
+
+```bash
+python3 -m unittest -v
+```
+
+The tests start the guard against a local stub node, so they need no endpoint and spend nothing.
 
 ## Use it from an AI agent
 
