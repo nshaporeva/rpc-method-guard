@@ -66,7 +66,7 @@ Example: "cap getProgramAccounts at 1 request per second" means set `"getProgram
 
 What the limits cover:
 
-- A limit is per method for all traffic that goes through the guard, not per client. The report cannot tell two clients apart; to compare them, run them at different times and compare reports.
+- A limit is per method for all traffic that goes through the guard, not per client. The report shows usage per client when callers send `X-Guard-Client`; calls without a label are counted as `unlabeled`.
 - Traffic that goes to the node directly is not limited and not counted. Every client must point to `http://127.0.0.1:8787`.
 - Before a series of calls, compare the planned number of calls per method with its `daily` limit. If the plan does not fit, tell the user before sending, not after the block.
 
